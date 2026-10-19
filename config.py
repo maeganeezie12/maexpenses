@@ -27,7 +27,7 @@ PAYLAH_SENDER = "paylah.alert@dbs.com"
 IBANKING_SENDER = "ibanking.alert@dbs.com"
 
 EMAIL_POLL_INTERVAL_SECONDS = int(os.getenv("EMAIL_POLL_INTERVAL_SECONDS") or "60")
-EMAIL_TIMEOUT_SECONDS = int(os.getenv("EMAIL_TIMEOUT_SECONDS") or "30")
+EMAIL_TIMEOUT_SECONDS = int(os.getenv("EMAIL_TIMEOUT_SECONDS") or "21600")
 
 CATEGORIES = [
     "Travel",
