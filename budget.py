@@ -24,7 +24,7 @@ _LOGO_IMG = mpimg.imread(_LOGO_PATH) if os.path.exists(_LOGO_PATH) else None
 # Allowance (money given to parents each month) gets a fixed target carved
 # out of income up front — like the savings target — rather than a
 # proportional share of the discretionary spending budget, so it's excluded
-# from the last-month percentage split the other categories benchmark off.
+# from the last-year percentage split the other categories benchmark off.
 _EXCLUDE_FROM_PCT_SPLIT = {"Allowance"}
 _SPEND_CATEGORIES = [c for c in CATEGORIES if c not in _EXCLUDE_FROM_PCT_SPLIT]
 
@@ -77,16 +77,17 @@ def _save(state: dict):
         json.dump(state, f, indent=2)
 
 
-def _last_month_category_pcts(today: date) -> dict:
-    """Share of spend per category (excl. income) for the calendar month
-    before `today`. Falls back to an even split across all spend categories
-    if last month has no logged expenses to benchmark against."""
-    last_month_start = _add_months(today.replace(day=1), -1)
-    last_month_end = today.replace(day=1) - timedelta(days=1)
+def _last_year_category_pcts(today: date) -> dict:
+    """Share of spend per category (excl. allowance) across the last full
+    calendar year (Jan 1 - Dec 31 of the year before `today`). Benchmarking
+    off a whole year smooths out month-to-month swings. Falls back to an even
+    split across all spend categories if that year has no logged expenses."""
+    last_year_start = date(today.year - 1, 1, 1)
+    last_year_end = date(today.year - 1, 12, 31)
 
     totals: dict = {}
     for e in fetch_expenses():
-        if last_month_start <= e["date"] <= last_month_end and e["category"] not in _EXCLUDE_FROM_PCT_SPLIT:
+        if last_year_start <= e["date"] <= last_year_end and e["category"] not in _EXCLUDE_FROM_PCT_SPLIT:
             totals[e["category"]] = totals.get(e["category"], 0.0) + e["price"]
 
     total = sum(totals.values())
@@ -136,7 +137,7 @@ def _current_month_extra_income(today: date) -> float:
 
 def set_budget(save_pct: float, today: date):
     """Persists this month's save percentage and allowance target. Salary,
-    allowance, any non-salary income, and the last-month category split are
+    allowance, any non-salary income, and the last-year category split are
     all looked up live every time the budget is displayed (see
     _live_totals) rather than frozen here, so a cashback logged mid-month or
     an expense backdated into last month immediately shows up. save_pct is
@@ -184,7 +185,7 @@ def _live_totals(state: dict, today: date) -> dict:
     non-salary income so far), then derives the savings target, the
     allowance target (fixed at last month's given amount), the remaining
     discretionary spending budget, and per-category budgets from the stored
-    save % and a category split recomputed fresh from last month's expenses
+    save % and a category split recomputed fresh from last full year's expenses
     every call — so a posthumously-logged expense for last month is picked
     up immediately rather than only at the next /setbudget or month
     rollover. Allowance is carved out up front like savings rather than
@@ -194,7 +195,7 @@ def _live_totals(state: dict, today: date) -> dict:
     savings_target = total_income * state["save_pct"] / 100
     allowance_target = state.get("allowance_target", 0.0)
     spending_budget = total_income - savings_target - allowance_target
-    category_pcts = _last_month_category_pcts(today)
+    category_pcts = _last_year_category_pcts(today)
     category_budgets = {cat: spending_budget * pct for cat, pct in category_pcts.items()}
     category_budgets["Allowance"] = allowance_target
     return {

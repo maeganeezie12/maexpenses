@@ -62,7 +62,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "each bar labeled with $ and % of the period, plus total/transactions/average in the title\n"
         "/setbudget — pick a savings % (10/15/20); it stays in effect every month until you pick a new one. "
         "Salary is your last recorded salary income in the *in* sheet, allowance to parents carries over from last "
-        "month's Allowance expense, and the rest of the categories follow last month's spend split\n"
+        "month's Allowance expense, and the rest of the categories follow last full year's spend split\n"
         "/budget — this month's budget used vs remaining (with % used), by category\n"
         "/last — pick a category; last 10 purchases logged in it (date, item, amount)\n"
         "/history — total spending by day/week/month (this/last/next year or all time)\n"
