@@ -52,7 +52,7 @@ _MONTH_PATTERN = "|".join(sorted(_MONTHS, key=len, reverse=True))
 # anywhere in a free-text message (e.g. "yesterday lunch 3.9", "grab 12 on fri").
 _DATE_PATTERNS = [
     (re.compile(r"\btoday\b"), lambda m, today: today),
-    (re.compile(r"\byesterday\b"), lambda m, today: today - timedelta(days=1)),
+    (re.compile(r"\b(?:yesterday|ytd)\b"), lambda m, today: today - timedelta(days=1)),
     (re.compile(r"\btomorrow\b"), lambda m, today: today + timedelta(days=1)),
     (
         re.compile(r"\b(?:last\s+|this\s+)?(" + _WEEKDAY_PATTERN + r")\b"),

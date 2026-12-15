@@ -10,6 +10,7 @@ import sheets
 import yahoo_watcher
 from analytics import (
     build_category_avg_table,
+    build_category_total_table,
     build_last_purchases_table,
     build_summary,
     has_investment_this_month,
@@ -21,9 +22,9 @@ from analytics import (
 from budget import build_no_budget_message, render_budget_chart, set_budget
 from config import ALLOWED_USER_ID, CATEGORIES, EMAIL_TIMEOUT_SECONDS, OUT_SHEET_NAME
 from integrity import run_daily_check
-from llm import find_explicit_category, parse_expense, parse_income
+from llm import CurrencyError, convert_to_sgd, find_explicit_category, parse_fee_reply, parse_expense, parse_income
 from salary_reminder import acknowledge_salary_transfer, salary_transfer_due
-from utils import today_local
+from utils import extract_date, today_local
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +245,77 @@ async def email_poll_job(context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+_FEE_CATEGORY = "Investment"
+
+
+def _pending_fees(context: ContextTypes.DEFAULT_TYPE) -> dict:
+    return context.bot_data.setdefault("pending_fees", {})
+
+
+def _remember_logged_row(context: ContextTypes.DEFAULT_TYPE, row: int, entry_date, item: str):
+    """Remember what was logged in a sheet row, so a later category change to
+    Investment (via the Wrong category? buttons) can still ask about a fee."""
+    rows = context.bot_data.setdefault("logged_rows", {})
+    rows[row] = (entry_date, item)
+    while len(rows) > 50:
+        rows.pop(next(iter(rows)))
+
+
+async def _ask_transaction_fee(context: ContextTypes.DEFAULT_TYPE, chat_id: int, entry_date, item: str):
+    fee_id = uuid.uuid4().hex[:10]
+    _pending_fees(context)[fee_id] = {"date": entry_date, "item": item}
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"Was there a transaction fee for {item}?\n"
+            "Reply with the amount (e.g. 2.5, or 2.5 usd), or tap No fee."
+        ),
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("No fee", callback_data=f"fee:no:{fee_id}")]]),
+    )
+
+
+async def fee_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not _authorized(update):
+        await query.answer()
+        return
+    _, _, fee_id = query.data.split(":", 2)
+    if _pending_fees(context).pop(fee_id, None) is None:
+        await query.answer("Already handled")
+        return
+    await query.answer("No fee")
+    await query.edit_message_text(f"{query.message.text.splitlines()[0]}\nNo transaction fee.", reply_markup=None)
+
+
+async def _handle_fee_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
+    """If a fee question is open and `text` is just an amount (optionally with a
+    currency), log it as a fee row and return True; otherwise return False."""
+    pending = _pending_fees(context)
+    if not pending:
+        return False
+    fee = parse_fee_reply(text)
+    if not fee:
+        return False
+
+    fee_id, info = list(pending.items())[-1]
+    amount, code = fee
+    try:
+        sgd = await convert_to_sgd(amount, code, info["date"])
+    except CurrencyError as e:
+        await update.message.reply_text(f"{e} — fee not logged. Try again shortly, or enter it in SGD.")
+        return True
+
+    pending.pop(fee_id, None)
+    description = f"{info['item']} transaction fee"
+    if code != "SGD":
+        description += f" ({amount:,.2f} {code})"
+    sheets.append_expense(info["date"], description, float(sgd), _FEE_CATEGORY)
+    await update.message.reply_text(
+        f"Logged expense: {info['date'].strftime('%d %b %Y')} | {description} | ${sgd:.2f} | {_FEE_CATEGORY}"
+    )
+    return True
+
+
 async def email_category_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not _authorized(update):
@@ -265,6 +337,8 @@ async def email_category_callback(update: Update, context: ContextTypes.DEFAULT_
         f"Logged expense: {txn['date'].strftime('%d %b %Y')} | {txn['item']} | ${txn['amount']:.2f} | {category}",
         reply_markup=None,
     )
+    if category == _FEE_CATEGORY:
+        await _ask_transaction_fee(context, query.message.chat_id, txn["date"], txn["item"])
 
 
 async def _handle_email_override(update: Update, context: ContextTypes.DEFAULT_TYPE, msg_id: str, txn: dict, text: str):
@@ -280,6 +354,8 @@ async def _handle_email_override(update: Update, context: ContextTypes.DEFAULT_T
         await update.message.reply_text(
             f"Logged expense: {txn['date'].strftime('%d %b %Y')} | {text} | ${txn['amount']:.2f} | {explicit_category}"
         )
+        if explicit_category == _FEE_CATEGORY:
+            await _ask_transaction_fee(context, update.message.chat_id, txn["date"], text)
     else:
         # Stays pending with no active timeout — she's engaged now, no need to expire it on her.
         await update.message.reply_text(
@@ -288,21 +364,56 @@ async def _handle_email_override(update: Update, context: ContextTypes.DEFAULT_T
         )
 
 
+_VALUE_PATTERN = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?![\w]|-\w)")
+
+
+def _has_value(text: str, today) -> bool:
+    """True if the message carries an amount (a standalone number once any
+    date phrase like '15/3' or 'ytd' is set aside), e.g. '12 lunch'."""
+    text = re.sub(r"\bytd\b", "yesterday", text, flags=re.IGNORECASE)
+    _, remaining = extract_date(text, today)
+    return bool(_VALUE_PATTERN.search(remaining))
+
+
+async def _close_pending_email_txn(context: ContextTypes.DEFAULT_TYPE, msg_id: str, txn: dict):
+    _pending_email_txns(context).pop(msg_id, None)
+    if txn["timeout_job"]:
+        txn["timeout_job"].schedule_removal()
+    try:
+        await context.bot.edit_message_text(
+            chat_id=txn["chat_id"],
+            message_id=txn["tg_message_id"],
+            text=f"💸 {txn['item']} | ${txn['amount']:.2f}\n\nSuperseded by your manual entry — not auto-logged.",
+            reply_markup=None,
+        )
+    except Exception:
+        logger.exception("Could not update superseded pending transaction message")
+
+
 async def log_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _authorized(update):
         return
 
     text = update.message.text.strip()
+    today = today_local()
+
+    if await _handle_fee_reply(update, context, text):
+        return
 
     pending = _pending_email_txns(context)
     if pending:
         msg_id, txn = list(pending.items())[-1]  # most recently detected still-open one
-        await _handle_email_override(update, context, msg_id, txn, text)
+        if not _has_value(text, today):
+            await _handle_email_override(update, context, msg_id, txn, text)
+            return
+        # A message with an amount is a brand-new expense: close the pending one and log normally.
+        await _close_pending_email_txn(context, msg_id, txn)
+
+    try:
+        parsed = await parse_expense(text, today)
+    except CurrencyError as e:
+        await update.message.reply_text(f"{e} — nothing logged. Try again shortly, or enter it in SGD.")
         return
-
-    today = today_local()
-
-    parsed = await parse_expense(text, today)
     entry_date = parsed["date"] or today
     row = sheets.append_expense(entry_date, parsed["item"], parsed["price"], parsed["category"])
 
@@ -316,6 +427,10 @@ async def log_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"{summary_line}\nWrong category?", reply_markup=_category_keyboard(row)
         )
+        _remember_logged_row(context, row, entry_date, parsed["item"])
+    if parsed["category"] == _FEE_CATEGORY:
+        await _ask_transaction_fee(context, update.message.chat_id, entry_date, parsed["item"])
+        context.bot_data.get("logged_rows", {}).pop(row, None)
 
 
 async def _send_summary(send_text, send_photo, send_media_group, pie_chart, trend_chart, caption):
@@ -338,6 +453,8 @@ async def _summary(update: Update, kind: str):
         update.message.reply_text, update.message.reply_photo, update.message.reply_media_group,
         pie_chart, trend_chart, insights,
     )
+    if kind == "y":
+        await update.message.reply_text(build_category_total_table(kind, today), parse_mode="Markdown")
 
 
 async def weekly_summary_job(context: ContextTypes.DEFAULT_TYPE):
@@ -710,3 +827,7 @@ async def category_fix_callback(update: Update, context: ContextTypes.DEFAULT_TY
     lines = query.message.text.split("\n")
     lines[0] = re.sub(r"\|\s*[^|]+$", f"| {category}", lines[0])
     await query.edit_message_text(lines[0], reply_markup=None)
+
+    logged = context.bot_data.get("logged_rows", {}).pop(int(row_str), None)
+    if category == _FEE_CATEGORY and logged:
+        await _ask_transaction_fee(context, query.message.chat_id, logged[0], logged[1])

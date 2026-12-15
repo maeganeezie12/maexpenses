@@ -37,6 +37,7 @@ from handlers import (
     income_command,
     last_category_callback,
     last_command,
+    fee_callback,
     log_message,
     net_callback,
     net_command,
@@ -139,6 +140,7 @@ def main():
     app.add_handler(CallbackQueryHandler(last_category_callback, pattern=r"^lastcat:"))
     app.add_handler(CallbackQueryHandler(salary_transfer_done_callback, pattern=r"^salarydone$"))
     app.add_handler(CallbackQueryHandler(email_category_callback, pattern=r"^emailcat:"))
+    app.add_handler(CallbackQueryHandler(fee_callback, pattern=r"^fee:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, log_message))
 
     logger.info("Expense bot starting...")

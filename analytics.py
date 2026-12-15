@@ -225,6 +225,29 @@ def build_category_avg_table(kind: str, today: date) -> str:
     return "\n".join(lines)
 
 
+def build_category_total_table(kind: str, today: date) -> str:
+    """Table of total spend and share of spend per category for the period."""
+    start, end = period_bounds(kind, today)
+    filtered = _filter(fetch_expenses(), start, end)
+    header_line = f"📋 Total Spent by Category — {_period_label(kind, start, end)}"
+
+    totals = _totals_by_category(filtered)
+    if not totals:
+        return f"{header_line}\n\nNo expenses logged for this period."
+
+    grand_total = sum(totals.values())
+    col_header = f"{'Category':<16}{'Total':>12}{'Share':>8}"
+    lines = [header_line, "```", col_header, "-" * len(col_header)]
+    for cat, total in sorted(totals.items(), key=lambda kv: kv[1], reverse=True):
+        name = f"{CATEGORY_EMOJI.get(cat, OTHER_EMOJI)} {cat}"
+        pct = total / grand_total * 100 if grand_total else 0
+        lines.append(f"{name:<16}{f'${total:,.2f}':>12}{f'{pct:.1f}%':>8}")
+    lines.append("-" * len(col_header))
+    lines.append(f"{'💵 Total':<16}{f'${grand_total:,.2f}':>12}{'100%':>8}")
+    lines.append("```")
+    return "\n".join(lines)
+
+
 def build_last_purchases_table(category: str, today: date, n: int = 10) -> str:
     """Text table of the most recently *entered* purchases in this
     category, excluding anything dated after today (e.g. a mistaken future

@@ -1,8 +1,10 @@
+import asyncio
 import json
 import logging
 import re
+import urllib.request
 from datetime import date as date_type
-from decimal import Decimal, DivisionByZero, InvalidOperation, ROUND_CEILING
+from decimal import Decimal, DivisionByZero, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 
 from google import genai
 from google.genai import types
@@ -84,32 +86,60 @@ def _fallback_category(item: str) -> str:
     return "Misc"
 
 
-# Chain of numbers joined by +, -, / (e.g. "100/3", "50+20-5") — division
-# binds tighter than +/- so "100/3+5" is (100/3)+5, matching normal maths.
-_ARITHMETIC_CHAIN = re.compile(r"\b\d+(?:\.\d+)?(?:\s*[+\-/]\s*\d+(?:\.\d+)?)+\b")
-_ARITHMETIC_TOKEN = re.compile(r"\d+(?:\.\d+)?|[+\-/]")
+# Numbers joined by +, -, *, / with optional parentheses (e.g. "100/3",
+# "50+20-5", "(3.6*4)-2"). Normal precedence: * and / bind tighter than +/-.
+_NUM = r"\d+(?:\.\d+)?"
+_TERM = r"\(*\s*" + _NUM + r"\s*\)*"
+_ARITHMETIC_CHAIN = re.compile(r"(?<![\w.])" + _TERM + r"(?:\s*[+\-*/]\s*" + _TERM + r")+(?![\w.])")
+_ARITHMETIC_TOKEN = re.compile(_NUM + r"|[+\-*/()]")
 
 
 def _eval_arithmetic(expr: str) -> Decimal:
     tokens = _ARITHMETIC_TOKEN.findall(expr)
-    terms, signs = [], []
-    current = Decimal(tokens[0])
-    i = 1
-    while i < len(tokens):
-        op, num = tokens[i], Decimal(tokens[i + 1])
-        if op == "/":
-            current = current / num
-        else:
-            terms.append(current)
-            signs.append(op)
-            current = num
-        i += 2
-    terms.append(current)
+    pos = 0
 
-    total = terms[0]
-    for sign, term in zip(signs, terms[1:]):
-        total = total + term if sign == "+" else total - term
-    return total
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def parse_expr() -> Decimal:
+        nonlocal pos
+        value = parse_term()
+        while peek() in ("+", "-"):
+            op = tokens[pos]
+            pos += 1
+            rhs = parse_term()
+            value = value + rhs if op == "+" else value - rhs
+        return value
+
+    def parse_term() -> Decimal:
+        nonlocal pos
+        value = parse_atom()
+        while peek() in ("*", "/"):
+            op = tokens[pos]
+            pos += 1
+            rhs = parse_atom()
+            value = value * rhs if op == "*" else value / rhs
+        return value
+
+    def parse_atom() -> Decimal:
+        nonlocal pos
+        tok = peek()
+        if tok == "(":
+            pos += 1
+            value = parse_expr()
+            if peek() != ")":
+                raise IndexError("unbalanced parentheses")
+            pos += 1
+            return value
+        if tok is None or tok in "+-*/)":
+            raise IndexError("unexpected token")
+        pos += 1
+        return Decimal(tok)
+
+    result = parse_expr()
+    if pos != len(tokens):
+        raise IndexError("trailing tokens")
+    return result
 
 
 def _apply_arithmetic(text: str, today: date_type) -> str:
@@ -125,10 +155,10 @@ def _apply_arithmetic(text: str, today: date_type) -> str:
         return text
 
     expr = m.group()
-    parts = re.split(r"\s*[+\-/]\s*", expr)
-    ops = re.findall(r"[+\-/]", expr)
+    parts = re.split(r"\s*[+\-*/]\s*", expr)
+    ops = re.findall(r"[+\-*/]", expr)
 
-    if all(op == "/" for op in ops) and len(parts) in (2, 3) and all("." not in p for p in parts):
+    if "(" not in expr and all(op == "/" for op in ops) and len(parts) in (2, 3) and all("." not in p for p in parts):
         try:
             day, month = int(parts[0]), int(parts[1])
             year = today.year
@@ -152,6 +182,83 @@ def _apply_arithmetic(text: str, today: date_type) -> str:
         return text
 
     return text[: m.start()] + str(value) + text[m.end() :]
+
+
+class CurrencyError(Exception):
+    """Raised when a foreign-currency amount can't be converted to SGD."""
+
+
+# Only an explicitly written currency code counts (e.g. "267 usd", "usd 267").
+_CURRENCIES = (
+    "usd eur gbp jpy myr aud cny rmb hkd thb idr krw twd inr nzd cad chf php vnd aed sar"
+).split()
+_CCY = "|".join(_CURRENCIES)
+_CCY_AFTER = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)\s*(" + _CCY + r")\b", re.IGNORECASE)
+_CCY_BEFORE = re.compile(r"\b(" + _CCY + r")\s*(\d[\d,]*(?:\.\d+)?)(?![\w.])", re.IGNORECASE)
+_FX_API = "https://api.frankfurter.dev/v1/{when}?base={base}&symbols=SGD"
+_fx_cache: dict = {}
+
+
+def _extract_foreign_amount(text: str):
+    """Returns (amount_str, CODE, text_with_currency_removed) or None. The
+    amount is left in the text as a bare number so the normal parsers see it."""
+    m = _CCY_AFTER.search(text)
+    if m:
+        amount, code = m.group(1), m.group(2)
+    else:
+        m = _CCY_BEFORE.search(text)
+        if not m:
+            return None
+        code, amount = m.group(1), m.group(2)
+    code = code.upper()
+    stripped = text[: m.start()] + amount.replace(",", "") + text[m.end() :]
+    return amount.replace(",", ""), ("CNY" if code == "RMB" else code), stripped
+
+
+def _fetch_sgd_rate(code: str, when: date_type) -> Decimal:
+    """SGD per 1 unit of `code` on `when` (ECB reference rate via Frankfurter;
+    weekends/holidays use the previous business day). Falls back to the latest
+    rate if that date isn't published yet (today / future)."""
+    key = (code, when)
+    if key in _fx_cache:
+        return _fx_cache[key]
+    for endpoint in (when.isoformat(), "latest"):
+        try:
+            url = _FX_API.format(when=endpoint, base=code)
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                rate = Decimal(str(json.load(resp)["rates"]["SGD"]))
+            _fx_cache[key] = rate
+            return rate
+        except Exception:
+            logger.warning("FX lookup failed for %s on %s", code, endpoint, exc_info=True)
+    raise CurrencyError(f"Couldn't fetch the {code}→SGD rate")
+
+
+_FEE_AMOUNT = r"\d[\d,]*(?:\.\d+)?"
+_FEE_CODE = _CCY + "|sgd"
+_FEE_RE = re.compile(
+    r"^\s*(?:(?P<c1>" + _FEE_CODE + r")\s*)?\$?\s*(?P<amt>" + _FEE_AMOUNT + r")\s*(?P<c2>" + _FEE_CODE + r")?\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_fee_reply(text: str):
+    """A reply that is nothing but an amount, optionally with a currency code
+    ("2.5", "2.5 usd", "usd 2.5", "sgd 3"). Returns (Decimal amount, CODE) —
+    SGD when no currency is given — or None if it's anything else."""
+    m = _FEE_RE.match(text)
+    if not m:
+        return None
+    code = (m.group("c1") or m.group("c2") or "SGD").upper()
+    return Decimal(m.group("amt").replace(",", "")), ("CNY" if code == "RMB" else code)
+
+
+async def convert_to_sgd(amount: Decimal, code: str, when: date_type) -> Decimal:
+    """Amount in `code` -> SGD at `when`'s rate, rounded to the cent."""
+    if code == "SGD":
+        return amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    rate = await asyncio.to_thread(_fetch_sgd_rate, code, when)
+    return (amount * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def _split_amount_and_text(text: str):
@@ -180,6 +287,24 @@ def _fallback_parse_income(text: str, today: date_type):
 
 
 async def parse_expense(text: str, today: date_type):
+    """Wrapper: handles an explicit foreign currency ("267 usd lunch"), converting
+    to SGD at that day's rate and keeping the original figure in the item."""
+    text = re.sub(r"\bytd\b", "yesterday", text, flags=re.IGNORECASE)
+    text = _apply_arithmetic(text, today)
+    foreign = _extract_foreign_amount(text)
+    if not foreign:
+        return await _parse_expense(text, today)
+
+    amount_str, code, stripped = foreign
+    result = await _parse_expense(stripped, today)
+    rate = await asyncio.to_thread(_fetch_sgd_rate, code, result["date"] or today)
+    original = result["price"]
+    result["price"] = float((Decimal(str(original)) * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    result["item"] = f"{result['item']} ({original:,.2f} {code})"
+    return result
+
+
+async def _parse_expense(text: str, today: date_type):
     """Parse a free-text expense message into date/item/price/category.
 
     Tries Gemini first for flexible language understanding; falls back to a
@@ -192,6 +317,7 @@ async def parse_expense(text: str, today: date_type):
     three ways) is resolved to a plain number up front, rounded UP to 2dp,
     before either parser sees the text.
     """
+    text = re.sub(r"\bytd\b", "yesterday", text, flags=re.IGNORECASE)
     text = _apply_arithmetic(text, today)
     explicit_category = find_explicit_category(text)
 
@@ -246,6 +372,7 @@ async def parse_income(text: str, today: date_type):
     description defaults to "salary" regardless of what either parser
     guessed — salary is the income /income gets used for bare-number-only.
     """
+    text = re.sub(r"\bytd\b", "yesterday", text, flags=re.IGNORECASE)
     _, remaining = extract_date(text, today)
     _, remaining = _split_amount_and_text(remaining)
     bare_amount_only = not remaining.strip()
