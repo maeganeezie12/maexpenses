@@ -753,11 +753,15 @@ def render_net_income_chart(option: str, today: date):
         cur = _add_months(cur, 1)
 
     net_values = []
+    net_ex_invest_values = []  # investments aren't a real expense, so exclude them
     for m_start in months:
         m_end = _add_months(m_start, 1) - timedelta(days=1)
         inc_total = sum(i["amount"] for i in income if m_start <= i["date"] <= m_end)
-        exp_total = sum(e["price"] for e in expenses if m_start <= e["date"] <= m_end)
+        month_exp = [e for e in expenses if m_start <= e["date"] <= m_end]
+        exp_total = sum(e["price"] for e in month_exp)
+        invest_total = sum(e["price"] for e in month_exp if e["category"] == "Investment")
         net_values.append(inc_total - exp_total)
+        net_ex_invest_values.append(inc_total - (exp_total - invest_total))
 
     if not any(net_values):
         return None
@@ -772,12 +776,16 @@ def render_net_income_chart(option: str, today: date):
 
     x = range(len(labels))
     ax.axhline(0, color=_GRIDLINE, linewidth=1, zorder=1)
-    ax.plot(x, net_values, color=_INK_SECONDARY, linewidth=1.5, zorder=2)
+    ax.plot(x, net_ex_invest_values, color="#a8a7a1", linewidth=1.5, linestyle="--", zorder=1.5,
+            label="Excl. investments")
+    ax.plot(x, net_values, color=_INK_SECONDARY, linewidth=1.5, zorder=2, label="Net")
     point_colors = [_STATUS_GOOD if v >= 0 else _STATUS_CRITICAL for v in net_values]
     ax.scatter(x, net_values, color=point_colors, zorder=3, s=28)
+    ax.legend(frameon=False, fontsize=8, loc="best", labelcolor=_INK_SECONDARY)
 
-    span = max(net_values) - min(net_values) or 1
-    ax.set_ylim(min(net_values) - span * 0.15, max(net_values) + span * 0.15)
+    all_vals = net_values + net_ex_invest_values
+    span = max(all_vals) - min(all_vals) or 1
+    ax.set_ylim(min(all_vals) - span * 0.15, max(all_vals) + span * 0.15)
     for xi, v in zip(x, net_values):
         ax.annotate(
             f"${v:,.0f}",
