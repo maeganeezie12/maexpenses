@@ -6,6 +6,8 @@ from datetime import timedelta
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.ext import ContextTypes
 
+import scheduled
+import trips
 import sheets
 import yahoo_watcher
 from analytics import (
@@ -49,6 +51,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Send me an expense like `3.9 lunch` and I'll log it to the *out* sheet "
         "(the amount can also be an expression like `100/3 lunch` to split a bill — "
         "+, -, / all work, division always rounds up to 2dp).\n"
+        "Name two categories back to back (e.g. `12 lunch FNB Shopping`) to set category + sub category "
+        "(sub category goes in column E of the out sheet).\n"
         "Send /income 1221 salary to log income to the *in* sheet.\n\n"
         "Commands:\n"
         "/income — log income, e.g. /income 1221 salary (a bare number with no description defaults to salary)\n"
@@ -68,6 +72,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/last — pick a category; last 10 purchases logged in it (date, item, amount)\n"
         "/history — total spending by day/week/month (this/last/next year or all time)\n"
         "/net — net income by month, income minus expenses (this/last/next year or all time)\n"
+        "/schedule — list/add/remove scheduled (recurring) expenses, e.g. /schedule add bft 3.5 FNB daily\n"
+        "/trip — log trips and see each trip's Travel spend by sub category (this/last/next year or all time)\n"
         "/checksheet — check for missing dates, missing categories, or new automated rows\n"
         "/gsheet — get the link to the out sheet\n"
         "/whoami — show your Telegram user ID\n"
@@ -91,7 +97,7 @@ async def undo_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not last:
         await update.message.reply_text("Nothing to undo.")
         return
-    sheets.clear_row(last["sheet"], last["row"])
+    sheets.clear_row(last["sheet"], last["row"], last.get("has_sub", False))
     await update.message.reply_text(f"Removed the last entry from the *{last['sheet']}* sheet.", parse_mode="Markdown")
 
 
@@ -415,11 +421,12 @@ async def log_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"{e} — nothing logged. Try again shortly, or enter it in SGD.")
         return
     entry_date = parsed["date"] or today
-    row = sheets.append_expense(entry_date, parsed["item"], parsed["price"], parsed["category"])
+    sub = parsed.get("sub_category")
+    row = sheets.append_expense(entry_date, parsed["item"], parsed["price"], parsed["category"], sub)
 
     summary_line = (
         f"Logged expense: {entry_date.strftime('%d %b %Y')} | {parsed['item']} | "
-        f"${parsed['price']:.2f} | {parsed['category']}"
+        f"${parsed['price']:.2f} | {parsed['category']}" + (f" > {sub}" if sub else "")
     )
     if parsed.get("category_explicit"):
         await update.message.reply_text(summary_line)
@@ -788,6 +795,199 @@ async def daily_check_job(context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(chat_id=ALLOWED_USER_ID, text=text, reply_markup=reply_markup)
 
     await _report_check_results(send_text)
+
+
+_SCHEDULE_USAGE = (
+    "Scheduled expenses (auto-logged to the out sheet):\n"
+    "/schedule — list them (tap to remove)\n"
+    "/schedule add <item> <amount> <category> daily\n"
+    "/schedule add <item> <amount> <category> weekly <mon..sun>\n"
+    "/schedule add <item> <amount> <category> monthly <day 1-31>\n"
+    "e.g. /schedule add bft 3.5 FNB daily"
+)
+
+
+def _schedule_list_keyboard(entries: list):
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(f"🗑 Remove #{e['id']} {e['item']}", callback_data=f"schedrm:{e['id']}")] for e in entries]
+    )
+
+
+def _parse_schedule_args(args: list):
+    """['bft','3.5','fnb','daily'] -> (item, amount, category, freq, day) or an error string."""
+    if len(args) < 4:
+        return "Not enough arguments."
+    freq_idx = next((i for i, a in enumerate(args) if a.lower() in ("daily", "weekly", "monthly")), None)
+    if freq_idx is None or freq_idx < 3:
+        return "Need: <item> <amount> <category> <daily|weekly|monthly> [day]."
+    freq = args[freq_idx].lower()
+    category_arg = args[freq_idx - 1]
+    category = next((c for c in CATEGORIES if c.lower() == category_arg.lower()), None)
+    if not category:
+        return f"Unknown category '{category_arg}'. Choose from: {', '.join(CATEGORIES)}."
+    try:
+        amount = float(args[freq_idx - 2])
+    except ValueError:
+        return f"'{args[freq_idx - 2]}' is not a valid amount."
+    item = " ".join(args[: freq_idx - 2]).strip()
+    if not item:
+        return "Missing item name."
+
+    extra = args[freq_idx + 1 :]
+    day = None
+    if freq == "weekly":
+        if not extra or extra[0].lower()[:3] not in scheduled.WEEKDAY_NAMES:
+            return "Weekly needs a weekday, e.g. weekly mon."
+        day = scheduled.WEEKDAY_NAMES.index(extra[0].lower()[:3])
+    elif freq == "monthly":
+        if not extra or not extra[0].isdigit() or not 1 <= int(extra[0]) <= 31:
+            return "Monthly needs a day of month 1-31, e.g. monthly 15."
+        day = int(extra[0])
+    return item, amount, category, freq, day
+
+
+async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _authorized(update):
+        return
+
+    args = context.args or []
+    if args and args[0].lower() == "add":
+        parsed = _parse_schedule_args(args[1:])
+        if isinstance(parsed, str):
+            await update.message.reply_text(f"{parsed}\n\n{_SCHEDULE_USAGE}")
+            return
+        item, amount, category, freq, day = parsed
+        entry = scheduled.add_scheduled(item, amount, category, freq, day, today_local())
+        await update.message.reply_text(f"Scheduled: {scheduled.describe(entry)}")
+        return
+
+    entries = scheduled.list_scheduled()
+    if not entries:
+        await update.message.reply_text(f"No scheduled expenses yet.\n\n{_SCHEDULE_USAGE}")
+        return
+    await update.message.reply_text(
+        "Scheduled expenses:\n" + "\n".join(scheduled.describe(e) for e in entries) + "\n\nAdd more: /schedule add ...",
+        reply_markup=_schedule_list_keyboard(entries),
+    )
+
+
+async def schedule_remove_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not _authorized(update):
+        await query.answer()
+        return
+
+    removed = scheduled.remove_scheduled(int(query.data.split(":", 1)[1]))
+    await query.answer("Removed" if removed else "Already removed")
+    entries = scheduled.list_scheduled()
+    if entries:
+        await query.edit_message_text(
+            "Scheduled expenses:\n" + "\n".join(scheduled.describe(e) for e in entries),
+            reply_markup=_schedule_list_keyboard(entries),
+        )
+    else:
+        await query.edit_message_text("No scheduled expenses.")
+
+
+async def scheduled_expense_job(context: ContextTypes.DEFAULT_TYPE):
+    for entry, d in scheduled.due_occurrences(today_local()):
+        try:
+            row = sheets.append_expense(d, entry["item"], entry["amount"], entry["category"])
+        except Exception:
+            logger.exception("Failed to log scheduled expense #%s for %s", entry["id"], d)
+            return  # keep order; retry on the next run
+        scheduled.mark_logged(entry["id"], d)
+        try:
+            # Red text marks it as automated, so the daily check reports it
+            # as a "new automated row" with an Acknowledge button.
+            sheets.set_row_red(OUT_SHEET_NAME, row)
+        except Exception:
+            logger.exception("Logged scheduled expense #%s but failed to colour row %s red", entry["id"], row)
+
+
+_TRIP_USAGE = (
+    "Trips:\n"
+    "/trip — trip breakdown for this/last/next year or all time\n"
+    "/trip add <name> <start> <end> — e.g. /trip add Japan 2026-03-05 2026-03-12 (or 5/3/2026)\n"
+    "/trip list — your trips (tap to remove)\n\n"
+    "Each trip sums your Travel-category expenses dated within its start–end dates, split by sub category."
+)
+
+
+def _trip_list_keyboard(items: list):
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(f"🗑 Remove #{t['id']} {t['name']}", callback_data=f"triprm:{t['id']}")] for t in items]
+    )
+
+
+async def trip_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _authorized(update):
+        return
+    today = today_local()
+    args = context.args or []
+
+    if not args:
+        await update.message.reply_text(
+            "Trip breakdown — pick a range:", reply_markup=_year_option_keyboard("tripsum", today)
+        )
+        return
+
+    if args[0].lower() == "add":
+        rest = args[1:]
+        if len(rest) < 3:
+            await update.message.reply_text(_TRIP_USAGE)
+            return
+        start, end = trips.parse_date(rest[-2], today), trips.parse_date(rest[-1], today)
+        name = " ".join(rest[:-2])
+        if not start or not end or end < start:
+            await update.message.reply_text(f"Couldn't read the dates (end must not be before start).\n\n{_TRIP_USAGE}")
+            return
+        trip = trips.add_trip(name, start, end)
+        await update.message.reply_text(f"Trip added: {trips.describe(trip)}")
+        return
+
+    if args[0].lower() == "list":
+        items = trips.list_trips()
+        if not items:
+            await update.message.reply_text("No trips logged yet.\n\n" + _TRIP_USAGE)
+            return
+        await update.message.reply_text(
+            "Trips:\n" + "\n".join(trips.describe(t) for t in items), reply_markup=_trip_list_keyboard(items)
+        )
+        return
+
+    await update.message.reply_text(_TRIP_USAGE)
+
+
+async def trip_summary_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not _authorized(update):
+        await query.answer()
+        return
+    await query.answer()
+    option = query.data.split(":", 1)[1]
+    year = trips.year_for_option(option, today_local())
+    chart, caption = trips.render_trip_chart(year)
+    if chart:
+        await query.message.reply_photo(photo=chart, caption=caption)
+    else:
+        await query.message.reply_text(caption)
+
+
+async def trip_remove_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not _authorized(update):
+        await query.answer()
+        return
+    removed = trips.remove_trip(int(query.data.split(":", 1)[1]))
+    await query.answer("Removed" if removed else "Already removed")
+    items = trips.list_trips()
+    if items:
+        await query.edit_message_text(
+            "Trips:\n" + "\n".join(trips.describe(t) for t in items), reply_markup=_trip_list_keyboard(items)
+        )
+    else:
+        await query.edit_message_text("No trips logged.")
 
 
 async def redack_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):

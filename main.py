@@ -43,6 +43,12 @@ from handlers import (
     net_command,
     redack_callback,
     salary_transfer_done_callback,
+    schedule_command,
+    trip_command,
+    trip_remove_callback,
+    trip_summary_callback,
+    schedule_remove_callback,
+    scheduled_expense_job,
     setbudget_callback,
     setbudget_command,
     spending_callback,
@@ -89,6 +95,12 @@ async def post_init(application):
     application.job_queue.run_daily(daily_check_job, time=check_time, name="daily_sheet_check")
     logger.info("Daily sheet check scheduled for %02d:%02d %s", DAILY_CHECK_HOUR, DAILY_CHECK_MINUTE, TIMEZONE)
 
+    # Runs once shortly after startup (catches up anything missed while offline), then daily just after midnight.
+    application.job_queue.run_once(scheduled_expense_job, when=15, name="scheduled_expenses_startup")
+    application.job_queue.run_daily(
+        scheduled_expense_job, time=time_type(hour=0, minute=5, tzinfo=tz), name="scheduled_expenses"
+    )
+
     weekly_time = time_type(hour=WEEKLY_SUMMARY_HOUR, minute=WEEKLY_SUMMARY_MINUTE, tzinfo=tz)
     application.job_queue.run_daily(weekly_summary_job, time=weekly_time, days=_SUNDAY, name="weekly_summary")
     logger.info(
@@ -126,6 +138,11 @@ def main():
     app.add_handler(CommandHandler("net", net_command))
     app.add_handler(CommandHandler("gsheet", gsheet_command))
     app.add_handler(CommandHandler("last", last_command))
+    app.add_handler(CommandHandler("schedule", schedule_command))
+    app.add_handler(CommandHandler("trip", trip_command))
+    app.add_handler(CallbackQueryHandler(trip_summary_callback, pattern=r"^tripsum:"))
+    app.add_handler(CallbackQueryHandler(trip_remove_callback, pattern=r"^triprm:"))
+    app.add_handler(CallbackQueryHandler(schedule_remove_callback, pattern=r"^schedrm:"))
 
     app.add_handler(CallbackQueryHandler(category_fix_callback, pattern=r"^cat:"))
     app.add_handler(CallbackQueryHandler(redack_callback, pattern=r"^redack:"))

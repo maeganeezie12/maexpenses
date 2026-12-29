@@ -9,3 +9,5 @@ expense_bot.log
 __pycache__/
 *.pyc
 *.pyo
+scheduled_expenses.json
+trips.json

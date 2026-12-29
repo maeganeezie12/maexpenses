@@ -62,6 +62,24 @@ def find_explicit_category(text: str):
     return None
 
 
+_CATEGORY_PAIR_RE = re.compile(
+    r"\b(" + "|".join(re.escape(c) for c in CATEGORIES) + r")\b[\s,/&+>-]*\b(" + "|".join(re.escape(c) for c in CATEGORIES) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def find_category_pair(text: str):
+    """Two category names written right after each other ("12 lunch FNB Shopping")
+    mean category + sub category. Returns (cat1, cat2, text_without_the_pair)
+    with canonical casing, or None."""
+    m = _CATEGORY_PAIR_RE.search(text)
+    if not m:
+        return None
+    canon = {c.lower(): c for c in CATEGORIES}
+    remaining = re.sub(r"\s{2,}", " ", text[: m.start()] + " " + text[m.end() :]).strip(" ,-")
+    return canon[m.group(1).lower()], canon[m.group(2).lower()], remaining
+
+
 _CATEGORY_KEYWORDS = {
     "FNB": ["lunch", "dinner", "breakfast", "brunch", "coffee", "food", "restaurant", "hawker", "snack",
             "bubble tea", "milk tea", "grocery", "groceries", "makan"],
@@ -319,7 +337,12 @@ async def _parse_expense(text: str, today: date_type):
     """
     text = re.sub(r"\bytd\b", "yesterday", text, flags=re.IGNORECASE)
     text = _apply_arithmetic(text, today)
-    explicit_category = find_explicit_category(text)
+    pair = find_category_pair(text)
+    sub_category = None
+    if pair:
+        explicit_category, sub_category, text = pair
+    else:
+        explicit_category = find_explicit_category(text)
 
     if _client:
         try:
@@ -353,6 +376,7 @@ async def _parse_expense(text: str, today: date_type):
             }
             result["category"] = explicit_category or result["category"]
             result["category_explicit"] = explicit_category is not None
+            result["sub_category"] = sub_category
             return result
         except Exception:
             logger.exception("Gemini call failed while parsing expense")
@@ -360,6 +384,7 @@ async def _parse_expense(text: str, today: date_type):
     result = _fallback_parse_expense(text, today)
     result["category"] = explicit_category or result["category"]
     result["category_explicit"] = explicit_category is not None
+    result["sub_category"] = sub_category
     return result
 
 

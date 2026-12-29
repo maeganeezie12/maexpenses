@@ -108,8 +108,19 @@ def _write_row(sheet_name: str, row_values: list) -> int:
     return row_number
 
 
-def append_expense(entry_date: date_type, item: str, price: float, category: str) -> int:
-    return _write_row(OUT_SHEET_NAME, [entry_date.isoformat(), item, price, category])
+def append_expense(entry_date: date_type, item: str, price: float, category: str, sub_category: str | None = None) -> int:
+    row = _write_row(OUT_SHEET_NAME, [entry_date.isoformat(), item, price, category])
+    if sub_category:
+        # Column E is written separately (not as part of the A:D row) so the
+        # "occupied row" check never trips over other columns' formulas.
+        _sheets.values().update(
+            spreadsheetId=SPREADSHEET_ID,
+            range=f"{OUT_SHEET_NAME}!E{row}",
+            valueInputOption="USER_ENTERED",
+            body={"values": [[sub_category]]},
+        ).execute()
+        _save_last_entry(OUT_SHEET_NAME, row, has_sub=True)
+    return row
 
 
 def append_income(entry_date: date_type, amount: float, description: str) -> int:
@@ -125,9 +136,9 @@ def update_category(row: int, category: str):
     ).execute()
 
 
-def _save_last_entry(sheet_name: str, row: int):
+def _save_last_entry(sheet_name: str, row: int, has_sub: bool = False):
     with open(_STATE_FILE, "w") as f:
-        json.dump({"sheet": sheet_name, "row": row}, f)
+        json.dump({"sheet": sheet_name, "row": row, "has_sub": has_sub}, f)
 
 
 def pop_last_entry():
@@ -149,6 +160,23 @@ def get_out_rows() -> list:
         .get(
             spreadsheetId=SPREADSHEET_ID,
             range=f"{OUT_SHEET_NAME}!A2:D{last_row}",
+            valueRenderOption="UNFORMATTED_VALUE",
+        )
+        .execute()
+    )
+    return result.get("values", [])
+
+
+def get_out_rows_with_sub() -> list:
+    """Like get_out_rows but also column E (sub category). Rows may be shorter than 5 cells."""
+    last_row = _next_row(OUT_SHEET_NAME) - 1
+    if last_row < 2:
+        return []
+    result = (
+        _sheets.values()
+        .get(
+            spreadsheetId=SPREADSHEET_ID,
+            range=f"{OUT_SHEET_NAME}!A2:E{last_row}",
             valueRenderOption="UNFORMATTED_VALUE",
         )
         .execute()
@@ -205,8 +233,16 @@ def get_row_details(sheet_name: str, num_cols: int) -> list:
 
 
 def set_row_black(sheet_name: str, row: int):
+    _set_row_color(sheet_name, row, 0)
+
+
+def set_row_red(sheet_name: str, row: int):
+    _set_row_color(sheet_name, row, 1)
+
+
+def _set_row_color(sheet_name: str, row: int, red: float):
     # Full sheet width, not just the tracked data columns (A:D) — "out" also has
-    # sub category/month/week starting columns that should turn black too.
+    # sub category/month/week starting columns that should change colour too.
     sheet_id = _get_sheet_id(sheet_name)
     end_col = _get_sheet_props(sheet_name)["gridProperties"]["columnCount"]
     _sheets.batchUpdate(
@@ -222,7 +258,7 @@ def set_row_black(sheet_name: str, row: int):
                             "startColumnIndex": 0,
                             "endColumnIndex": end_col,
                         },
-                        "cell": {"userEnteredFormat": {"textFormat": {"foregroundColor": {"red": 0, "green": 0, "blue": 0}}}},
+                        "cell": {"userEnteredFormat": {"textFormat": {"foregroundColor": {"red": red, "green": 0, "blue": 0}}}},
                         "fields": "userEnteredFormat.textFormat.foregroundColor",
                     }
                 }
@@ -231,12 +267,12 @@ def set_row_black(sheet_name: str, row: int):
     ).execute()
 
 
-def clear_row(sheet_name: str, row: int):
+def clear_row(sheet_name: str, row: int, has_sub: bool = False):
     # Clearing (rather than deleting the row dimension) avoids shifting rows
     # in a spreadsheet where other tabs (pivots, net_calc, query_out/in) may
     # reference fixed row ranges.
     _sheets.values().clear(
         spreadsheetId=SPREADSHEET_ID,
-        range=f"{sheet_name}!A{row}:D{row}",
+        range=f"{sheet_name}!A{row}:{'E' if has_sub else 'D'}{row}",
         body={},
     ).execute()
