@@ -83,14 +83,16 @@ def _token_to_parts(m):
 
 def parse_trip_text(text: str, today: date | None = None):
     """"Japan 25 dec to 30 dec", "Japan 5/3 12/3/2026", "Ski dec 28 - jan 3 2027", ...
-    -> (name, start, end) or None. A date with no year means the current year; if
+    -> (name, start, end) or None. One date = a day trip. A date with no year means the current year; if
     only one side has a year the other follows it, and a range that would end
     before it starts rolls the end (or start) over the year boundary."""
     default_year = (today or today_local()).year
     matches = list(_DATE_TOKEN.finditer(text))
-    if len(matches) != 2:
+    if len(matches) not in (1, 2):
         return None
-    (d1, m1, y1), (d2, m2, y2) = _token_to_parts(matches[0]), _token_to_parts(matches[1])
+    first = _token_to_parts(matches[0])
+    # One date only = a day trip (start and end are the same day).
+    (d1, m1, y1), (d2, m2, y2) = first, (_token_to_parts(matches[1]) if len(matches) == 2 else first)
     ys, ye = y1 or y2 or default_year, y2 or y1 or default_year
     try:
         start, end = date(ys, m1, d1), date(ye, m2, d2)
