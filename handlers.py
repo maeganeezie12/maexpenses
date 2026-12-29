@@ -909,7 +909,8 @@ _TRIP_USAGE = (
     "Trips:\n"
     "/trip — trip breakdown for this/last/next year or all time\n"
     "/trip add <name> <start> to <end> — e.g. /trip add Japan 25 dec to 30 dec, or just /trip add Genting 14 mar for a day trip (no year = this year; also 5/3/2026 or 2026-03-05 work)\n"
-    "/trip list — your trips (tap to remove)\n\n"
+    "/trip list — your trips (tap to remove)\n"
+    "/trip remove <id> — remove a trip by its id\n\n"
     "Each trip sums your Travel-category expenses dated within its start–end dates, split by sub category."
 )
 
@@ -942,6 +943,17 @@ async def trip_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         name, start, end = parsed
         trip = trips.add_trip(name, start, end)
         await update.message.reply_text(f"Trip added: {trips.describe(trip)}")
+        return
+
+    if args[0].lower() in ("remove", "rm", "delete"):
+        raw = args[1].lstrip("#") if len(args) > 1 else ""
+        if not raw.isdigit():
+            await update.message.reply_text("Usage: /trip remove <id> — ids are shown in /trip list.")
+            return
+        removed = trips.remove_trip(int(raw))
+        await update.message.reply_text(
+            f"Removed trip: {trips.describe(removed)}" if removed else f"No trip with id #{raw}. Check /trip list."
+        )
         return
 
     if args[0].lower() == "list":
