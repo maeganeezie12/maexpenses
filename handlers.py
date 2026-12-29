@@ -7,6 +7,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.ext import ContextTypes
 
 import scheduled
+import subcategories
 import trips
 import sheets
 import yahoo_watcher
@@ -51,8 +52,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Send me an expense like `3.9 lunch` and I'll log it to the *out* sheet "
         "(the amount can also be an expression like `100/3 lunch` to split a bill — "
         "+, -, / all work, division always rounds up to 2dp).\n"
-        "Name two categories back to back (e.g. `12 lunch FNB Shopping`) to set category + sub category "
-        "(sub category goes in column E of the out sheet).\n"
+        "Add a sub category by naming it right after the category (e.g. `12 lunch FNB snacks`). It must already exist in "
+        "column E of the out sheet (or be a main category); singular/plural forms are standardised.\n"
         "Send /income 1221 salary to log income to the *in* sheet.\n\n"
         "Commands:\n"
         "/income — log income, e.g. /income 1221 salary (a bare number with no description defaults to salary)\n"
@@ -352,16 +353,18 @@ async def _handle_email_override(update: Update, context: ContextTypes.DEFAULT_T
         txn["timeout_job"].schedule_removal()
         txn["timeout_job"] = None
     txn["item"] = text
-    explicit_category = find_explicit_category(text)
+    explicit_category, sub, cleaned = subcategories.resolve(text)
 
     if explicit_category:
         _pending_email_txns(context).pop(msg_id, None)
-        sheets.append_expense(txn["date"], text, txn["amount"], explicit_category)
+        description = cleaned if sub else text
+        sheets.append_expense(txn["date"], description, txn["amount"], explicit_category, sub)
         await update.message.reply_text(
-            f"Logged expense: {txn['date'].strftime('%d %b %Y')} | {text} | ${txn['amount']:.2f} | {explicit_category}"
+            f"Logged expense: {txn['date'].strftime('%d %b %Y')} | {description} | ${txn['amount']:.2f} | "
+            f"{explicit_category}" + (f" > {sub}" if sub else "")
         )
         if explicit_category == _FEE_CATEGORY:
-            await _ask_transaction_fee(context, update.message.chat_id, txn["date"], text)
+            await _ask_transaction_fee(context, update.message.chat_id, txn["date"], description)
     else:
         # Stays pending with no active timeout — she's engaged now, no need to expire it on her.
         await update.message.reply_text(
@@ -800,7 +803,7 @@ async def daily_check_job(context: ContextTypes.DEFAULT_TYPE):
 _SCHEDULE_USAGE = (
     "Scheduled expenses (auto-logged to the out sheet):\n"
     "/schedule — list them (tap to remove)\n"
-    "/schedule add <item> <amount> <category> daily\n"
+    "/schedule add <item> <amount> <category> [sub category] daily\n"
     "/schedule add <item> <amount> <category> weekly <mon..sun>\n"
     "/schedule add <item> <amount> <category> monthly <day 1-31>\n"
     "e.g. /schedule add bft 3.5 FNB daily"
@@ -821,15 +824,19 @@ def _parse_schedule_args(args: list):
     if freq_idx is None or freq_idx < 3:
         return "Need: <item> <amount> <category> <daily|weekly|monthly> [day]."
     freq = args[freq_idx].lower()
-    category_arg = args[freq_idx - 1]
-    category = next((c for c in CATEGORIES if c.lower() == category_arg.lower()), None)
+    # "<category>" or "<category> <sub category>" right before the frequency word.
+    cat_idx = freq_idx - 1
+    sub = None
+    if freq_idx >= 4 and subcategories.find_category(args[freq_idx - 2]) and subcategories.canonical_sub(args[freq_idx - 1]):
+        cat_idx, sub = freq_idx - 2, subcategories.canonical_sub(args[freq_idx - 1])
+    category = subcategories.find_category(args[cat_idx])
     if not category:
-        return f"Unknown category '{category_arg}'. Choose from: {', '.join(CATEGORIES)}."
+        return f"Unknown category '{args[cat_idx]}'. Choose from: {', '.join(CATEGORIES)}."
     try:
-        amount = float(args[freq_idx - 2])
+        amount = float(args[cat_idx - 1])
     except ValueError:
-        return f"'{args[freq_idx - 2]}' is not a valid amount."
-    item = " ".join(args[: freq_idx - 2]).strip()
+        return f"'{args[cat_idx - 1]}' is not a valid amount."
+    item = " ".join(args[: cat_idx - 1]).strip()
     if not item:
         return "Missing item name."
 
@@ -843,7 +850,7 @@ def _parse_schedule_args(args: list):
         if not extra or not extra[0].isdigit() or not 1 <= int(extra[0]) <= 31:
             return "Monthly needs a day of month 1-31, e.g. monthly 15."
         day = int(extra[0])
-    return item, amount, category, freq, day
+    return item, amount, category, freq, day, sub
 
 
 async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -856,8 +863,8 @@ async def schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if isinstance(parsed, str):
             await update.message.reply_text(f"{parsed}\n\n{_SCHEDULE_USAGE}")
             return
-        item, amount, category, freq, day = parsed
-        entry = scheduled.add_scheduled(item, amount, category, freq, day, today_local())
+        item, amount, category, freq, day, sub = parsed
+        entry = scheduled.add_scheduled(item, amount, category, freq, day, today_local(), sub)
         await update.message.reply_text(f"Scheduled: {scheduled.describe(entry)}")
         return
 
@@ -892,7 +899,9 @@ async def schedule_remove_callback(update: Update, context: ContextTypes.DEFAULT
 async def scheduled_expense_job(context: ContextTypes.DEFAULT_TYPE):
     for entry, d in scheduled.due_occurrences(today_local()):
         try:
-            row = sheets.append_expense(d, entry["item"], entry["amount"], entry["category"])
+            row = sheets.append_expense(
+                d, entry["item"], entry["amount"], entry["category"], entry.get("sub_category")
+            )
         except Exception:
             logger.exception("Failed to log scheduled expense #%s for %s", entry["id"], d)
             return  # keep order; retry on the next run

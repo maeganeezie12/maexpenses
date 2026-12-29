@@ -120,6 +120,9 @@ def append_expense(entry_date: date_type, item: str, price: float, category: str
             body={"values": [[sub_category]]},
         ).execute()
         _save_last_entry(OUT_SHEET_NAME, row, has_sub=True)
+        import subcategories
+
+        subcategories.remember_sub(sub_category)
     return row
 
 
@@ -182,6 +185,15 @@ def get_out_rows_with_sub() -> list:
         .execute()
     )
     return result.get("values", [])
+
+
+def get_sub_category_values() -> list:
+    """Every non-empty value in the out sheet's column E (sub category), header excluded."""
+    last_row = _next_row(OUT_SHEET_NAME) - 1
+    if last_row < 2:
+        return []
+    result = _sheets.values().get(spreadsheetId=SPREADSHEET_ID, range=f"{OUT_SHEET_NAME}!E2:E{last_row}").execute()
+    return [row[0] for row in result.get("values", []) if row and row[0] not in ("", None)]
 
 
 def get_in_rows() -> list:

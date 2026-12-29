@@ -9,6 +9,7 @@ from decimal import Decimal, DivisionByZero, InvalidOperation, ROUND_CEILING, RO
 from google import genai
 from google.genai import types
 
+import subcategories
 from config import CATEGORIES, GEMINI_API_KEY
 from utils import extract_date
 
@@ -53,31 +54,11 @@ _client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 def find_explicit_category(text: str):
     """If the user's raw text already names one of the fixed categories
-    (any case, whole word), return its canonically-cased form. This overrides
-    whatever the LLM/fallback would have guessed, and skips the confirm-category
-    keyboard entirely since the user already said exactly what they meant."""
-    for category in CATEGORIES:
-        if re.search(r"\b" + re.escape(category) + r"\b", text, re.IGNORECASE):
-            return category
-    return None
-
-
-_CATEGORY_PAIR_RE = re.compile(
-    r"\b(" + "|".join(re.escape(c) for c in CATEGORIES) + r")\b[\s,/&+>-]*\b(" + "|".join(re.escape(c) for c in CATEGORIES) + r")\b",
-    re.IGNORECASE,
-)
-
-
-def find_category_pair(text: str):
-    """Two category names written right after each other ("12 lunch FNB Shopping")
-    mean category + sub category. Returns (cat1, cat2, text_without_the_pair)
-    with canonical casing, or None."""
-    m = _CATEGORY_PAIR_RE.search(text)
-    if not m:
-        return None
-    canon = {c.lower(): c for c in CATEGORIES}
-    remaining = re.sub(r"\s{2,}", " ", text[: m.start()] + " " + text[m.end() :]).strip(" ,-")
-    return canon[m.group(1).lower()], canon[m.group(2).lower()], remaining
+    (any case, singular or plural), return its canonically-cased form. This
+    overrides whatever the LLM/fallback would have guessed, and skips the
+    confirm-category keyboard entirely since the user already said exactly
+    what they meant."""
+    return subcategories.find_category(text)
 
 
 _CATEGORY_KEYWORDS = {
@@ -337,12 +318,7 @@ async def _parse_expense(text: str, today: date_type):
     """
     text = re.sub(r"\bytd\b", "yesterday", text, flags=re.IGNORECASE)
     text = _apply_arithmetic(text, today)
-    pair = find_category_pair(text)
-    sub_category = None
-    if pair:
-        explicit_category, sub_category, text = pair
-    else:
-        explicit_category = find_explicit_category(text)
+    explicit_category, sub_category, text = subcategories.resolve(text)
 
     if _client:
         try:

@@ -34,7 +34,9 @@ def list_scheduled() -> list:
     return _load()
 
 
-def add_scheduled(item: str, amount: float, category: str, freq: str, day: int | None, today: date) -> dict:
+def add_scheduled(
+    item: str, amount: float, category: str, freq: str, day: int | None, today: date, sub_category: str | None = None
+) -> dict:
     entries = _load()
     next_id = max((e["id"] for e in entries), default=0) + 1
     entry = {
@@ -42,6 +44,7 @@ def add_scheduled(item: str, amount: float, category: str, freq: str, day: int |
         "item": item,
         "amount": amount,
         "category": category,
+        "sub_category": sub_category,
         "freq": freq,
         "day": day,
         # Nothing before today is back-filled for a newly added schedule.
@@ -67,7 +70,8 @@ def describe(entry: dict) -> str:
         when = f"every {WEEKDAY_NAMES[entry['day']]}"
     else:
         when = f"monthly on day {entry['day']}"
-    return f"#{entry['id']} {entry['item']} | ${entry['amount']:.2f} | {entry['category']} | {when}"
+    cat = entry["category"] + (f" > {entry['sub_category']}" if entry.get("sub_category") else "")
+    return f"#{entry['id']} {entry['item']} | ${entry['amount']:.2f} | {cat} | {when}"
 
 
 def _is_due_on(entry: dict, d: date) -> bool:
