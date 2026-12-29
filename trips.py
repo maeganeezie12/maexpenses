@@ -12,6 +12,7 @@ import re
 from datetime import date, datetime, timedelta
 
 import sheets
+from utils import today_local
 
 _STATE_FILE = os.path.join(os.path.dirname(__file__), "trips.json")
 _SHEETS_EPOCH = date(1899, 12, 30)
@@ -46,6 +47,65 @@ def parse_date(text: str, today: date):
     except ValueError:
         pass
     return None
+
+
+_MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3, "apr": 4, "april": 4,
+    "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7, "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10, "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_MON = "|".join(sorted(_MONTHS, key=len, reverse=True))
+_DATE_TOKEN = re.compile(
+    r"(?P<iso>\d{4}-\d{1,2}-\d{1,2})"
+    r"|(?P<slash>\d{1,2}/\d{1,2}(?:/\d{2,4})?)"
+    r"|(?P<dm>\d{1,2})(?:st|nd|rd|th)?\s+(?P<dmon>" + _MON + r")\b(?:,?\s+(?P<dmy>\d{4})\b)?"
+    r"|\b(?P<mon>" + _MON + r")\s+(?P<md>\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(?P<mdy>\d{4})\b)?",
+    re.IGNORECASE,
+)
+
+
+def _token_to_parts(m):
+    """-> (day, month, year_or_None) or None if not a real date."""
+    if m.group("iso"):
+        y, mo, d = (int(x) for x in m.group("iso").split("-"))
+        return d, mo, y
+    if m.group("slash"):
+        parts = [int(x) for x in m.group("slash").split("/")]
+        year = None
+        if len(parts) == 3:
+            year = parts[2] + 2000 if parts[2] < 100 else parts[2]
+        return parts[0], parts[1], year
+    if m.group("dm"):
+        return int(m.group("dm")), _MONTHS[m.group("dmon").lower()], int(m.group("dmy")) if m.group("dmy") else None
+    return int(m.group("md")), _MONTHS[m.group("mon").lower()], int(m.group("mdy")) if m.group("mdy") else None
+
+
+def parse_trip_text(text: str, today: date | None = None):
+    """"Japan 25 dec to 30 dec", "Japan 5/3 12/3/2026", "Ski dec 28 - jan 3 2027", ...
+    -> (name, start, end) or None. A date with no year means the current year; if
+    only one side has a year the other follows it, and a range that would end
+    before it starts rolls the end (or start) over the year boundary."""
+    default_year = (today or today_local()).year
+    matches = list(_DATE_TOKEN.finditer(text))
+    if len(matches) != 2:
+        return None
+    (d1, m1, y1), (d2, m2, y2) = _token_to_parts(matches[0]), _token_to_parts(matches[1])
+    ys, ye = y1 or y2 or default_year, y2 or y1 or default_year
+    try:
+        start, end = date(ys, m1, d1), date(ye, m2, d2)
+        if end < start:
+            if y2 is None:
+                end = date(ye + 1, m2, d2)
+            elif y1 is None:
+                start = date(ys - 1, m1, d1)
+    except ValueError:
+        return None
+    if end < start:
+        return None
+    name = text[: matches[0].start()].strip(" ,-:")
+    name = re.sub(r"\s+(from|on)$", "", name, flags=re.IGNORECASE).strip()
+    return name, start, end
 
 
 def add_trip(name: str, start: date, end: date) -> dict:

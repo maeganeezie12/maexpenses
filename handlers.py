@@ -908,7 +908,7 @@ async def scheduled_expense_job(context: ContextTypes.DEFAULT_TYPE):
 _TRIP_USAGE = (
     "Trips:\n"
     "/trip — trip breakdown for this/last/next year or all time\n"
-    "/trip add <name> <start> <end> — e.g. /trip add Japan 2026-03-05 2026-03-12 (or 5/3/2026)\n"
+    "/trip add <name> <start> to <end> — e.g. /trip add Japan 25 dec to 30 dec (no year = this year; also 5/3/2026 or 2026-03-05 work)\n"
     "/trip list — your trips (tap to remove)\n\n"
     "Each trip sums your Travel-category expenses dated within its start–end dates, split by sub category."
 )
@@ -933,15 +933,13 @@ async def trip_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if args[0].lower() == "add":
-        rest = args[1:]
-        if len(rest) < 3:
-            await update.message.reply_text(_TRIP_USAGE)
+        parsed = trips.parse_trip_text(" ".join(args[1:]))
+        if not parsed or not parsed[0]:
+            await update.message.reply_text(
+                f"Couldn't read that — I need a name and two dates (end not before start).\n\n{_TRIP_USAGE}"
+            )
             return
-        start, end = trips.parse_date(rest[-2], today), trips.parse_date(rest[-1], today)
-        name = " ".join(rest[:-2])
-        if not start or not end or end < start:
-            await update.message.reply_text(f"Couldn't read the dates (end must not be before start).\n\n{_TRIP_USAGE}")
-            return
+        name, start, end = parsed
         trip = trips.add_trip(name, start, end)
         await update.message.reply_text(f"Trip added: {trips.describe(trip)}")
         return
