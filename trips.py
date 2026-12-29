@@ -132,7 +132,7 @@ def remove_trip(trip_id: int):
 
 
 def list_trips() -> list:
-    return sorted(_load(), key=lambda t: t["start"])
+    return sorted(_load(), key=lambda t: (t["start"], t["end"], t["id"]))
 
 
 def describe(trip: dict) -> str:
@@ -205,7 +205,7 @@ def summary_caption(label: str, blocks: list, unassigned: float) -> str:
     for b in blocks:
         days = trip_days(b["trip"])
         lines.append(
-            f"✈️ {b['trip']['name']}: ${b['total']:,.2f} over {days} day{'s' if days != 1 else ''} "
+            f"✈️ #{b['trip']['id']} {b['trip']['name']}: ${b['total']:,.2f} over {days} day{'s' if days != 1 else ''} "
             f"(${b['total'] / days:,.2f}/day)"
         )
     lines.append(f"Trips total: ${grand_total:,.2f}")
@@ -259,7 +259,7 @@ def render_trip_chart(year):
         t = b["trip"]
         start = date.fromisoformat(t["start"])
         days = trip_days(t)
-        names.append(f"{t['name']}\n{start.strftime('%b %Y')} · {days}d\n${b['total'] / days:,.0f}/day")
+        names.append(f"#{t['id']} {t['name']}\n{start.strftime('%b %Y')} · {days}d\n${b['total'] / days:,.0f}/day")
 
     width = max(6.5, 1.4 * len(blocks) + 3.5)
     fig, ax = plt.subplots(figsize=(width, 5.2), dpi=150)
