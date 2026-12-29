@@ -982,6 +982,9 @@ async def trip_summary_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await query.message.reply_photo(photo=chart, caption=caption)
     else:
         await query.message.reply_text(caption)
+    leftover = trips.unassigned_message(year)
+    if leftover:
+        await query.message.reply_text(leftover)
 
 
 async def trip_remove_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):

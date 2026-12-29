@@ -142,13 +142,21 @@ def describe(trip: dict) -> str:
 
 def _travel_expenses() -> list:
     out = []
-    for row in sheets.get_out_rows_with_sub():
+    for sheet_row, row in enumerate(sheets.get_out_rows_with_sub(), start=2):
         if len(row) < 4 or not isinstance(row[0], (int, float)) or not isinstance(row[2], (int, float)):
             continue
         if str(row[3]).strip().lower() != TRAVEL_CATEGORY.lower():
             continue
         sub = str(row[4]).strip() if len(row) > 4 and row[4] not in ("", None) else ""
-        out.append({"date": _SHEETS_EPOCH + timedelta(days=int(row[0])), "amount": float(row[2]), "sub": sub})
+        out.append(
+            {
+                "date": _SHEETS_EPOCH + timedelta(days=int(row[0])),
+                "item": str(row[1]),
+                "amount": float(row[2]),
+                "sub": sub,
+                "row": sheet_row,
+            }
+        )
     return out
 
 
@@ -162,7 +170,8 @@ def year_for_option(option: str, today: date):
 def compute_year(year):
     """Per-trip Travel breakdown for one calendar year, or every trip when year is None.
 
-    Returns (label, trip_blocks, unassigned_total). Each block is
+    Returns (label, trip_blocks, unassigned_expenses) — the last is the list of
+    Travel expenses in the range that fall outside every trip's dates. Each block is
     {trip, by_sub: {sub: amount}, total}. Overlapping trips: an expense dated in
     the overlap goes to the earlier-starting trip, so nothing is counted twice.
     """
@@ -180,9 +189,9 @@ def compute_year(year):
                 key = e["sub"] or NO_SUB
                 by_sub[key] = by_sub.get(key, 0.0) + e["amount"]
         blocks.append({"trip": t, "by_sub": by_sub, "total": sum(by_sub.values())})
-    unassigned = sum(
-        e["amount"] for i, e in enumerate(expenses) if i not in claimed and (year is None or e["date"].year == year)
-    )
+    unassigned = [
+        e for i, e in enumerate(expenses) if i not in claimed and (year is None or e["date"].year == year)
+    ]
     return label, blocks, unassigned
 
 
@@ -216,7 +225,8 @@ def render_trip_chart(year):
 
     from analytics import _CATEGORY_COLOR, _GRIDLINE, _INK_PRIMARY, _INK_SECONDARY, _OTHER_COLOR, _PALETTE_HEX, _SURFACE
 
-    label, blocks, unassigned = compute_year(year)
+    label, blocks, unassigned_items = compute_year(year)
+    unassigned = sum(e["amount"] for e in unassigned_items)
     if not blocks:
         return None, f"No trips logged for {label}. Add one with /trip add <name> <start> <end>."
     if not any(b["total"] for b in blocks):
@@ -294,3 +304,20 @@ def render_trip_chart(year):
     plt.close(fig)
     buf.seek(0)
     return buf, summary_caption(label, blocks, unassigned)
+
+
+def unassigned_message(year):
+    """Travel expenses in the range dated outside every trip, so they can be
+    added to a trip (/trip add) or recategorized. None when there are none."""
+    label, _, items = compute_year(year)
+    if not items:
+        return None
+    items = sorted(items, key=lambda e: e["date"])
+    lines = [f"Travel expenses outside any trip — {label} (${sum(e['amount'] for e in items):,.2f}):"]
+    for e in items:
+        sub = f" | {e['sub']}" if e["sub"] else ""
+        lines.append(f"• {e['date'].strftime('%d %b %Y')} | {e['item']} | ${e['amount']:,.2f}{sub} (row {e['row']})")
+    text = "\n".join(lines)
+    if len(text) > 3900:  # Telegram's 4096-char limit
+        text = text[:3900].rsplit("\n", 1)[0] + "\n…and more (see the out sheet)."
+    return text + "\n\nAdd a trip covering these dates with /trip add."
